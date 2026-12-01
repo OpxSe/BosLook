@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "boslook"
-version = "0.3.1-jan.2"
+version = "0.3.1-jan.3"
 dependencies = [
  "anyhow",
  "argon2",
