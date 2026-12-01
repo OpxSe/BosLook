@@ -281,7 +281,11 @@ async fn delete_source(State(app): State<Arc<App>>, headers: HeaderMap, Query(q)
 
 #[derive(Deserialize)]
 struct Page {
+    #[serde(default)]
     source: String,
+    /// Statt einer Quelle: Telegramme aller Quellen mit Text, aber ohne Ort
+    #[serde(default)]
+    unknown: bool,
     limit: Option<u32>,
     before: Option<i64>,
 }
@@ -291,7 +295,9 @@ async fn telegrams(State(app): State<Arc<App>>, headers: HeaderMap, Query(page):
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let limit = page.limit.unwrap_or(100).min(1000);
-    match app.db.lock().unwrap().latest(&page.source, limit, page.before) {
+    let db = app.db.lock().unwrap();
+    let list = if page.unknown { db.latest_unknown(limit, page.before) } else { db.latest(&page.source, limit, page.before) };
+    match list {
         Ok(list) => Json(list).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }

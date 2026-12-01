@@ -222,11 +222,24 @@ impl Db {
 
     /// Die neuesten Telegramme einer Quelle, optional nur die älteren als `before` (für Blättern).
     pub fn latest(&self, source: &str, limit: u32, before: Option<i64>) -> Result<Vec<Telegram>> {
-        let sql = format!("SELECT {TELEGRAMS} FROM telegrams WHERE source = ? AND id < ? ORDER BY id DESC LIMIT ?");
+        self.page("source = ?", Some(source), limit, before)
+    }
+
+    /// Die neuesten Telegramme aller Quellen mit Text, aber ohne Ort (Adresse ohne Beschreibung).
+    pub fn latest_unknown(&self, limit: u32, before: Option<i64>) -> Result<Vec<Telegram>> {
+        self.page("ort = '' AND TRIM(message) <> ''", None, limit, before)
+    }
+
+    fn page(&self, filter: &str, source: Option<&str>, limit: u32, before: Option<i64>) -> Result<Vec<Telegram>> {
+        let sql = format!("SELECT {TELEGRAMS} FROM telegrams WHERE {filter} AND id < ? ORDER BY id DESC LIMIT ?");
         let sql = self.sql(&sql);
         type Row = (i64, String, String, String, String, String, String, String, String, String);
         let rows: Vec<Row> = run!(self, |pool| {
-            sqlx::query_as(&sql).bind(source).bind(before.unwrap_or(i64::MAX)).bind(i64::from(limit)).fetch_all(pool).await
+            let mut q = sqlx::query_as(&sql);
+            if let Some(source) = source {
+                q = q.bind(source);
+            }
+            q.bind(before.unwrap_or(i64::MAX)).bind(i64::from(limit)).fetch_all(pool).await
         })?;
         Ok(rows
             .into_iter()
@@ -344,6 +357,22 @@ mod tests {
         assert_eq!(db.latest("Andere", 10, None).unwrap()[0].id, 3);
         assert!(db.contains(Kind::Fms, "62631230", "Einsatz übernommen").unwrap());
         assert!(!db.contains(Kind::Fms, "62631230", "anders").unwrap());
+    }
+
+    #[test]
+    fn unknown_has_text_but_no_ort() {
+        let db = Db::open(":memory:").unwrap();
+        let mut known = pocsag("1000001", "a");
+        known.ort = "Irgendwo".into();
+        let mut tone = pocsag("1000002", "a");
+        tone.message = " ".into();
+        let other = Telegram { source: "Andere".into(), ..pocsag("1000003", "b") };
+        for t in [known, tone, pocsag("1000004", "a"), other] {
+            db.insert(&t).unwrap();
+        }
+        let page = db.latest_unknown(10, None).unwrap();
+        assert_eq!(page.iter().map(|t| t.address.as_str()).collect::<Vec<_>>(), ["1000003", "1000004"]);
+        assert_eq!(db.latest_unknown(10, Some(page[0].id)).unwrap()[0].address, "1000004");
     }
 
     #[test]
