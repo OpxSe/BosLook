@@ -71,6 +71,11 @@
   .kind { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 4px; color: #fff; }
   .kind.pocsag { background: var(--pocsag); } .kind.fms { background: var(--fms); } .kind.zvei { background: var(--zvei); } .kind.wetter { background: var(--wetter); }
   tr.new { background: var(--new); transition: background 3s; }
+  .panel.unknown tbody tr { cursor: pointer; }
+  td.src { color: var(--muted); font-style: italic; }
+  tr.describe td { background: var(--bg); }
+  tr.describe input { font: inherit; padding: 4px 6px; margin: 2px 4px 2px 0; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text); }
+  tr.describe .err { color: var(--danger); }
   .more { margin: 12px auto; display: block; }
   #login { max-width: 320px; margin: 15vh auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 24px; }
   /* Der Schriftzug im Banner ist hellgrau und braucht einen dunklen Hintergrund */
@@ -211,9 +216,14 @@ const rank = (c) => { const i = order.indexOf(c.key); return i < 0 ? order.lengt
 const ordered = () => [...COLUMNS].sort((a, b) => rank(a) - rank(b));
 const visible = () => ordered().filter((c) => !hidden.includes(c.key));
 
-function row(t, isNew) {
+// Sammel-Reiter: Telegramme aller Quellen mit Text, aber ohne Ort (Adresse ohne Beschreibung)
+const UNKNOWN = "❓ Unbekannt";
+const isUnknown = (t) => !t.ort && (t.message ?? "").trim() !== "";
+
+function row(t, isNew, unknown) {
   const tr = document.createElement("tr");
   tr.telegram = t;
+  if (unknown) { tr.title = "Klicken, um eine Beschreibung anzulegen"; tr.onclick = () => describe(tr); }
   if (isNew) { tr.className = "new"; setTimeout(() => tr.classList.remove("new"), 50); }
   for (const c of visible()) {
     const td = document.createElement("td");
@@ -223,6 +233,10 @@ function row(t, isNew) {
       b.className = "kind " + t.kind;
       b.textContent = t.kind.toUpperCase();
       td.append(b);
+    } else if (unknown && c.key === "ort") {
+      // Im Sammel-Reiter steht statt des (leeren) Orts der Reiter, aus dem das Telegramm kommt
+      td.className = "src";
+      td.textContent = t.source;
     } else td.textContent = c.key === "time" ? new Date(t.time).toLocaleString("de-DE") : t[c.key] ?? "";
     tr.append(td);
   }
@@ -246,7 +260,10 @@ function columns() {
       }
       head.append(th);
     }
-    for (const tr of [...p.rows.children]) tr.replaceWith(row(tr.telegram, false));
+    for (const tr of [...p.rows.children]) {
+      if (tr.telegram) tr.replaceWith(row(tr.telegram, false, p.unknown));
+      else tr.remove();
+    }
   }
   applyWidths();
 }
@@ -352,7 +369,8 @@ function panel(source) {
   tab.dataset.source = source;
   tab.hidden = hiddenTabs.includes(source);
   tab.append(source);
-  const p = { rows: el.querySelector("tbody"), more: el.querySelector(".more"), oldest: null, el, tab, unread: 0 };
+  const p = { rows: el.querySelector("tbody"), more: el.querySelector(".more"), oldest: null, el, tab, unread: 0, unknown: source === UNKNOWN };
+  el.classList.toggle("unknown", p.unknown);
   p.more.onclick = () => loadOlder(source);
   tab.onclick = () => select(source);
   tab.ondragstart = (e) => {
@@ -390,9 +408,13 @@ function tabMenu() {
       if (!box.checked && active === source) selectVisible();
     };
     const label = el("label"); label.append(box, " " + source);
-    const remove = el("button", "", "Löschen"); remove.title = "Alle Telegramme dieses Reiters löschen";
-    remove.onclick = () => deleteTab(source);
-    const line = el("div", "col"); line.append(label, remove);
+    const line = el("div", "col"); line.append(label);
+    // Der Sammel-Reiter hat keine eigenen Telegramme zum Löschen
+    if (source !== UNKNOWN) {
+      const remove = el("button", "", "Löschen"); remove.title = "Alle Telegramme dieses Reiters löschen";
+      remove.onclick = () => deleteTab(source);
+      line.append(remove);
+    }
     return line;
   }));
 }
@@ -518,12 +540,12 @@ $("panels").onpointerdown = (e) => {
 
 async function loadOlder(source) {
   const p = panel(source);
-  const query = new URLSearchParams({ source, limit: 100 });
+  const query = new URLSearchParams(p.unknown ? { unknown: true, limit: 100 } : { source, limit: 100 });
   if (p.oldest) query.set("before", p.oldest);
   const res = await fetch("/api/telegrams?" + query);
   if (res.status === 401) return showLogin();
   const list = await res.json();
-  for (const t of list) p.rows.append(row(t, false));
+  for (const t of list) p.rows.append(row(t, false, p.unknown));
   if (list.length) p.oldest = list[list.length - 1].id;
   p.more.hidden = list.length < 100;
 }
@@ -534,17 +556,62 @@ function connect() {
   socket.onopen = () => { $("status").className = "on"; $("status").textContent = "live"; };
   socket.onmessage = (e) => {
     const t = JSON.parse(e.data);
-    const p = panel(t.source);
-    // Gleiche ID: bessere Fassung vom Doppelfilter, ersetzt die Zeile
-    const old = t.id && [...p.rows.children].find((tr) => tr.telegram.id === t.id);
-    if (old) return old.replaceWith(row(t, false));
-    p.rows.prepend(row(t, true));
-    if (t.source !== active) setUnread(p, p.unread + 1);
+    live(panel(t.source), t);
+    if (isUnknown(t)) live(panel(UNKNOWN), t);
   };
   socket.onclose = () => {
     $("status").className = "off"; $("status").textContent = "getrennt";
     if (!$("app").hidden) setTimeout(connect, 3000);
   };
+}
+
+function live(p, t) {
+  // Gleiche ID: bessere Fassung vom Doppelfilter, ersetzt die Zeile
+  const old = t.id && [...p.rows.children].find((tr) => tr.telegram?.id === t.id);
+  if (old) return old.replaceWith(row(t, false, p.unknown));
+  p.rows.prepend(row(t, true, p.unknown));
+  if (p !== panels.get(active)) setUnread(p, p.unread + 1);
+}
+
+// Im Sammel-Reiter: Beschreibung für die Adresse direkt unter der Zeile anlegen. Gespeichert
+// wird ins Adressbuch (wie unter „Beschreibungen“), danach verschwinden die Zeilen dieser Adresse.
+function describe(tr) {
+  if (tr.nextElementSibling?.classList.contains("describe")) return tr.nextElementSibling.remove();
+  const t = tr.telegram;
+  const form = el("tr", "describe");
+  const td = el("td"); td.colSpan = visible().length;
+  const input = (name, value, placeholder) => {
+    const i = el("input"); i.name = name; i.value = value; i.placeholder = placeholder;
+    i.onkeydown = (e) => { if (e.key === "Enter") ok.click(); if (e.key === "Escape") form.remove(); };
+    return i;
+  };
+  const fields = [input("address", t.address + "*", "Adresse"), input("ort", "", "Ort"), input("kurz", "", "Kurzbeschreibung"), input("lang", "", "Langbeschreibung")];
+  fields[0].size = 10;
+  fields[0].title = "* = alle Subs, sonst z. B. 1234567a";
+  const ok = el("button", "primary", "Speichern");
+  const cancel = el("button", "", "Abbrechen");
+  const msg = el("span", "err");
+  cancel.onclick = () => form.remove();
+  ok.onclick = async () => {
+    const body = { old: null };
+    for (const f of fields) body[f.name] = f.value;
+    const res = await fetch("/api/descriptions", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (res.status === 401) return showLogin();
+    if (!res.ok) { msg.textContent = await res.text(); return; }
+    const d = await res.json();
+    const all = d.address.endsWith("*");
+    const matches = (x) => all ? x.address === d.address.slice(0, -1) : x.address + x.sub === d.address;
+    for (const r of [...panels.get(UNKNOWN).rows.children]) {
+      if (r.telegram && matches(r.telegram)) {
+        if (r.nextElementSibling?.classList.contains("describe")) r.nextElementSibling.remove();
+        r.remove();
+      }
+    }
+  };
+  td.append(...fields, ok, cancel, msg);
+  form.append(td);
+  tr.after(form);
+  fields[1].focus();
 }
 
 function showLogin() {
@@ -565,8 +632,8 @@ async function showApp() {
   fetch("/api/me").then((r) => r.json()).then((m) => { $("version").textContent = m.version; });
   loadUpdate();
   pluginPages();
-  for (const s of sources) panel(s);
-  await Promise.all(sources.map(loadOlder));
+  for (const s of [...sources, UNKNOWN]) panel(s);
+  await Promise.all([...sources, UNKNOWN].map(loadOlder));
   connect();
 }
 
